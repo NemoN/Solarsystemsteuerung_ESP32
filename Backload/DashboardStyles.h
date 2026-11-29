@@ -142,9 +142,9 @@ html.light .backload .page-nav a[aria-current="page"]{background:#c7eae3;color:#
 .backload h2{font-size:1.1rem;line-height:1.3}
 .backload p{line-height:1.4;margin:7px 0}
 .backload .message:empty{display:none}
-.backload .heading h2,.backload #auto-heading{display:flex;align-items:center;gap:11px}
-.backload .section-icon{width:24px;height:24px;flex:none;fill:none;stroke:#bfeef0;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-html.light .backload .section-icon{stroke:#087d85}
+.backload .heading h2,.backload #auto-heading,.backload #quiet-heading{display:flex;align-items:center;gap:11px}
+.backload .section-icon{width:24px;height:24px;flex:none;color:#bfeef0;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+html.light .backload .section-icon{color:#087d85}
 .backload .badge{font-size:.82rem;padding:5px 9px}
 .backload .badge.on{background:#075c40;color:#e6fff1}
 .backload input,.backload select{background:var(--field);border-color:var(--line2);min-height:42px}
