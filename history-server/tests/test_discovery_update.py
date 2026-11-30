@@ -57,9 +57,9 @@ def test_update_disabled_origin_check_and_restart_status(tmp_path, monkeypatch):
     with TestClient(create_app(settings, start_collector=False)) as client:
         assert client.post("/api/update", headers={"origin": "http://evil", "x-requested-with": "HistoryUI"}).status_code == 403
         assert client.post("/api/update", headers={"origin": "http://testserver"}).status_code == 403
-        with patch("app.main.subprocess.Popen") as popen:
+        with patch("app.main.asyncio.create_subprocess_exec") as launch:
             assert client.post("/api/update", headers={"origin": "http://testserver", "x-requested-with": "HistoryUI"}).status_code == 202
-            assert popen.call_count == 1
+            launch.assert_awaited_once()
             assert client.get("/api/update").json()["state"] == "running"
     write_status(status_path(settings.database_path), "restarting", "Neustart")
     with TestClient(create_app(settings, start_collector=False)) as client:

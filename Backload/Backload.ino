@@ -47,7 +47,7 @@
 #include <time.h>
 
 // Zentrale Firmware-Version: bei Änderungen hier aktualisieren.
-const char* FIRMWARE_VERSION = "3.7.1";
+const char* FIRMWARE_VERSION = "3.7.2";
 // Der AP wird nur für Einrichtung und Wiederherstellung benötigt.
 constexpr bool AP_RECOVERY_ONLY = true;
 
@@ -57,7 +57,9 @@ bool SIMULATION_MODE = false;
 bool modeTransition = false;
 unsigned long modeRestartAt = 0;
 bool otaActive = false, otaFinished = false, otaVerificationPending = false;
-unsigned long otaLastActivity = 0, otaStoppedAt = 0, otaBootCheckStarted = 0;
+unsigned long otaLastActivity = 0, otaStoppedAt = 0;
+uint32_t otaBootCheckAt = 0;
+uint8_t otaBootCheckAttempts = 0;
 size_t otaExpectedSize = 0, otaReceived = 0;
 size_t otaLastChunkOffset = 0, otaLastChunkLength = 0;
 unsigned otaLoggedPercent = 0;
@@ -1180,7 +1182,7 @@ void loadFirmwareCheck() {
     strlcpy(firmwareLatestTag, saved.c_str(), sizeof(firmwareLatestTag));
 }
 
-void firmwareCheckTask(void*) {
+bool fetchLatestFirmware() {
   bool ok = false;
   WiFiClientSecure client;
   client.setCACert(GITHUB_ROOT_CERTS);
@@ -1223,6 +1225,11 @@ void firmwareCheckTask(void*) {
     }
   }
   http.end();
+  return ok;
+}
+
+void firmwareCheckTask(void*) {
+  const bool ok = fetchLatestFirmware();
   firmwareCheckState.store(ok ? FIRMWARE_CHECK_READY : FIRMWARE_CHECK_FAILED);
   vTaskDelete(nullptr);
 }
@@ -2341,8 +2348,10 @@ void setup() {
   digitalWrite(OIL_BURNER_PIN, HIGH);
   pinMode(OIL_BURNER_PIN, OUTPUT);
   esp_ota_img_states_t imageState;
-  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &imageState) == ESP_OK && imageState == ESP_OTA_IMG_PENDING_VERIFY)
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &imageState) == ESP_OK && imageState == ESP_OTA_IMG_PENDING_VERIFY) {
     otaVerificationPending = true;
+    otaBootCheckAt = millis();
+  }
   Preferences mode;
   if (mode.begin("backload-mode", true)) {
     SIMULATION_MODE = mode.getBool("test", SIMULATION_MODE);
@@ -2550,6 +2559,35 @@ void setup() {
   beginWebSerialMonitor();
 }
 
+void serviceOtaBootCheck(uint32_t now) {
+  constexpr uint8_t maxAttempts = 3;
+  if (!otaVerificationPending || otaBootCheckAttempts >= maxAttempts) return;
+  const uint32_t waitMs = otaBootCheckAttempts == 0 ? 10000 : 1000;
+  if (uint32_t(now - otaBootCheckAt) < waitMs) return;
+  otaBootCheckAt = now;
+
+  if (storageReady && (WiFi.getMode() & WIFI_AP)) {
+    ++otaBootCheckAttempts;
+    const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
+    if (result == ESP_OK) {
+      otaVerificationPending = false;
+      FirmwareLog.println("Neue Firmware gestartet und bestätigt.");
+      measureTemperatures();
+      lastMeasurement = millis();
+      return;
+    }
+    FirmwareLog.printf("Firmware-Bestätigung %u/%u fehlgeschlagen (%d).\n",
+      unsigned(otaBootCheckAttempts), unsigned(maxAttempts), int(result));
+    if (otaBootCheckAttempts < maxAttempts) return;
+  }
+
+  otaBootCheckAttempts = maxAttempts;
+  FirmwareLog.println("Firmware-Startprüfung fehlgeschlagen. Rückkehr zur vorherigen Version.");
+  const esp_err_t rollback = esp_ota_mark_app_invalid_rollback_and_reboot();
+  // Bei erfolgreichem Rollback startet der ESP direkt neu.
+  FirmwareLog.printf("Firmware-Rückfall fehlgeschlagen (%d). Ausgänge bleiben gesperrt. Firmware per USB prüfen.\n", int(rollback));
+}
+
 void loop() {
   servicePump();
   remoteRelayUpdate.loop();
@@ -2586,18 +2624,7 @@ void loop() {
       githubUpdateState.store(GH_FAILED); cancelOta();
     }
   }
-  if (otaVerificationPending && now - otaBootCheckStarted >= 10000) {
-    if (storageReady && (WiFi.getMode() & WIFI_AP)) {
-      if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
-        otaVerificationPending = false;
-        FirmwareLog.println("Neue Firmware gestartet und bestätigt.\n");
-        measureTemperatures(); lastMeasurement = millis();
-      }
-    } else {
-      FirmwareLog.println("Firmware-Startprüfung fehlgeschlagen; Rückkehr zur vorherigen Version.\n");
-      esp_ota_mark_app_invalid_rollback_and_reboot();
-    }
-  }
+  serviceOtaBootCheck(now);
   if (modeTransition && now - modeRestartAt >= 2500) { savePumpRuntime(true); ESP.restart(); }
   serviceStatusLed(now);
   if (now - lastHeartbeat >= 500) {

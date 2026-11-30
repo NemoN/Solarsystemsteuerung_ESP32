@@ -13,6 +13,7 @@ def function(signature):
 
 harness = r'''
 #include "FirmwareRelease.h"
+#include "RelayResponse.h"
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -44,11 +45,35 @@ uint32_t millis(){return ms;}
 uint32_t fakeTime(void*){return epoch;}
 #define time(x) fakeTime(x)
 size_t strlcpy(char* dst,const char* src,size_t n){size_t len=strlen(src);if(n){size_t count=len<n-1?len:n-1;memcpy(dst,src,count);dst[count]=0;}return len;}
-void firmwareCheckTask(void*) {}
+constexpr int HTTP_CODE_OK=200;
+const char* GITHUB_ROOT_CERTS="test";
+int liveClients=0, closedTasks=0;
+struct WiFiClient {
+  int available(){return 0;}
+  int read(uint8_t*, size_t){return 0;}
+};
+struct WiFiClientSecure : WiFiClient {
+  WiFiClientSecure(){++liveClients;}
+  ~WiFiClientSecure(){--liveClients;}
+  void setCACert(const char*){}
+  void setHandshakeTimeout(unsigned){}
+};
+struct HTTPClient {
+  void useHTTP10(bool){} void setConnectTimeout(int){} void setTimeout(int){} void setReuse(bool){}
+  void setUserAgent(const char*){} void addHeader(const char*, const char*){}
+  bool begin(WiFiClient&, const char*){return true;}
+  int GET(){return 503;} int getSize(){return 0;}
+  WiFiClient* getStreamPtr(){return nullptr;}
+  bool connected(){return false;} void end(){}
+};
+void delay(unsigned duration){ms+=duration;}
+void vTaskDelete(void*){assert(liveClients==0);++closedTasks;}
 bool taskStarts=true; int launches=0;
 int xTaskCreate(void(*)(void*),const char*,int,void*,int,void*){++launches;return taskStarts?pdPASS:0;}
 '''
 harness += function('void loadFirmwareCheck()')
+harness += function('bool fetchLatestFirmware()')
+harness += function('void firmwareCheckTask(void*)')
 harness += function('void serviceFirmwareCheck()')
 harness += r'''
 int main() {
@@ -63,7 +88,9 @@ int main() {
   serviceFirmwareCheck();assert(!strcmp(firmwareLatestTag,"v3.4.0") && firmwareCheckPreferences.latest=="v3.4.0");
   epoch+=86399;serviceFirmwareCheck();assert(launches==1);
   ++epoch;serviceFirmwareCheck();assert(launches==2);
-  firmwareCheckState=FIRMWARE_CHECK_FAILED;serviceFirmwareCheck();
+  firmwareCheckTask(nullptr);
+  assert(closedTasks==1 && firmwareCheckState==FIRMWARE_CHECK_FAILED);
+  serviceFirmwareCheck();
   assert(!strcmp(firmwareLatestTag,"v3.4.0") && firmwareCheckPreferences.last==epoch);
   firmwareLatestTag[0]=0;firmwareCheckLastAttempt=0;loadFirmwareCheck();
   assert(!strcmp(firmwareLatestTag,"v3.4.0") && firmwareCheckLastAttempt==epoch);

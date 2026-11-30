@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from datetime import date
-import math
 
 SENSOR_MESSAGES = {
     "ok": "OK",
@@ -56,7 +55,7 @@ def parse_runtime(payload) -> tuple[RuntimePeriod, ...]:
                     date(period // 100, period % 100, 1)
                 else:
                     date(period, 1, 1)
-            except ValueError:
+            except (ValueError, OverflowError):
                 continue
             seen.add(period)
             records.append(RuntimePeriod(kind, period, *values))
@@ -104,8 +103,7 @@ def parse_reading(payload) -> Reading:
             temperature = item.get("temperature")
             if item.get("valid") is not True or item.get("fault", 0) != 0 or item.get("sensorError"):
                 state = "sensor_error"
-            elif (type(temperature) not in (int, float) or not math.isfinite(temperature)
-                  or not -200 <= temperature <= 850):
+            elif type(temperature) not in (int, float) or not -200 <= temperature <= 850:
                 # MAX31865/PT100/PT1000: defensiver Messbereich, keine Sentinel-Werte.
                 state = "invalid"
             else:

@@ -5,6 +5,7 @@
 #include <mbedtls/base64.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <nvs.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <atomic>
@@ -16,7 +17,8 @@
 #include "RelayWatchdog.h"
 
 constexpr uint8_t RELAY_PINS[] = {32, 33, 25, 26};
-constexpr char RELAY_FIRMWARE_VERSION[] = "3.6.0";
+constexpr char RELAY_FIRMWARE_VERSION[] = "3.7.2";
+constexpr char RELAY_NAMESPACE[] = "relay-board";
 constexpr uint32_t RETRY_MS = 30000;
 struct Config { char ssid[33]; char password[64]; char key[33]; char apPassword[17]; };
 Config config = {};
@@ -91,6 +93,27 @@ void randomHex(char* output, size_t characters) {
   static const char digits[] = "0123456789abcdef";
   for (size_t i = 0; i < characters; i++) output[i] = digits[esp_random() & 15];
   output[characters] = '\0';
+}
+bool loadRelayConfig() {
+  // Preferences unterscheidet beim Lesen einen fehlenden Eintrag nicht von einem Lesefehler.
+  nvs_handle_t handle;
+  if (nvs_open(RELAY_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+  Config saved = {};
+  size_t length = sizeof(saved);
+  const esp_err_t result = nvs_get_blob(handle, "config", &saved, &length);
+  nvs_close(handle);
+  if (result == ESP_ERR_NVS_NOT_FOUND) {
+    randomHex(saved.key, sizeof(saved.key) - 1);
+    randomHex(saved.apPassword, sizeof(saved.apPassword) - 1);
+    if (prefs.putBytes("config", &saved, sizeof(saved)) != sizeof(saved)) return false;
+  } else if (result != ESP_OK || length != sizeof(saved) ||
+             !memchr(saved.ssid, 0, sizeof(saved.ssid)) || !memchr(saved.password, 0, sizeof(saved.password)) ||
+             strnlen(saved.key, sizeof(saved.key)) != sizeof(saved.key) - 1 ||
+             strnlen(saved.apPassword, sizeof(saved.apPassword)) != sizeof(saved.apPassword) - 1) {
+    return false;
+  }
+  config = saved;
+  return true;
 }
 void setAllOff() {
   for (uint8_t pin : RELAY_PINS) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
@@ -215,13 +238,7 @@ void setup() {
   if (running && esp_ota_get_state_partition(running, &imageState) == ESP_OK && imageState == ESP_OTA_IMG_PENDING_VERIFY) {
     bootVerificationPending = true; bootVerificationStarted = millis();
   }
-  storeReady = prefs.begin("relay-board", false);
-  if (storeReady && prefs.getBytesLength("config") == sizeof(config)) prefs.getBytes("config", &config, sizeof(config));
-  config.ssid[32] = config.password[63] = config.key[32] = config.apPassword[16] = '\0';
-  if (storeReady && (strlen(config.key) != 32 || strlen(config.apPassword) != 16)) {
-    randomHex(config.key, 32); randomHex(config.apPassword, 16);
-    if (prefs.putBytes("config", &config, sizeof(config)) != sizeof(config)) storeReady = false;
-  }
+  storeReady = prefs.begin(RELAY_NAMESPACE, false) && loadRelayConfig();
   if (storeReady && prefs.isKey("relaymask")) {
     const uint8_t saved = prefs.getUChar("relaymask", 255);
     if (saved <= 15) {
@@ -300,7 +317,10 @@ void setup() {
 }
 void loop() {
   loopHeartbeat.store(millis());
-  const uint32_t now = millis(); server.handleClient(); relayOta.loop(); updatePairButton(now);
+  server.handleClient();
+  relayOta.loop();
+  const uint32_t now = millis();
+  updatePairButton(now);
   const uint8_t otaError = static_cast<uint8_t>(relayOta.lastError());
   if (otaError && otaError != lastKnownOtaError) {
     lastKnownOtaError = otaError;
@@ -316,7 +336,13 @@ void loop() {
     bootVerificationPending = false;
     Serial.println("Firmware-Startprüfung erfolgreich.");
   }
-  if (reconnect && now - reconnectAt >= 500) { reconnect = false; WiFi.disconnect(false, true); connecting = wasConnected = false; connectWifi(); }
+  if (reconnect && now - reconnectAt >= 500) {
+    reconnect = false;
+    WiFi.disconnect(false, true);
+    connecting = wasConnected = false;
+    connectWifi();
+    return;
+  }
   if (WiFi.status() == WL_CONNECTED && pairConnecting) {
     if (now - lastPairClaim >= 1200) { lastPairClaim = now; claimPairing(); }
     if (pairConnecting && now - connectAt >= 20000) { Serial.println("Kopplung: Verbindung wurde nicht abgeschlossen."); pairConnecting = connecting = false; WiFi.disconnect(false, false); lastPairScan = now; }

@@ -1,4 +1,5 @@
 """Optionaler Git-Updateprozess für einen systemd-Dienst."""
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -23,15 +24,30 @@ def write_status(path, state, message):
     os.replace(name, path)
 
 
-def check_updates(database_path, *, root=ROOT):
-    """Prüft den verfolgten Branch und liest nur Commits zum History-Server."""
-    path = status_path(database_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with (path.parent / "history-update.lock").open("a") as lock:
+class UpdateBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def update_lock(database_path, inherited_fd=None):
+    if inherited_fd is None:
+        directory = Path(database_path).parent
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = (directory / "history-update.lock").open("a")
+    else:
+        handle = os.fdopen(inherited_fd, "a")
+    with handle as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("Ein Update oder eine Prüfung läuft bereits.") from exc
+            raise UpdateBusy("Ein Update oder eine Prüfung läuft bereits.") from exc
+        # Nur schließen: Bei Übergabe an den Kindprozess hält dessen Deskriptor die Sperre weiter.
+        yield lock
+
+
+def check_updates(database_path, *, root=ROOT):
+    """Prüft den verfolgten Branch und liest nur Commits zum History-Server."""
+    with update_lock(database_path):
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         def git(*args):
             return subprocess.run(["git", *args], cwd=root, env=env, check=True,
@@ -52,13 +68,9 @@ def check_updates(database_path, *, root=ROOT):
                 "can_update": behind > 0 and ahead == 0 and not dirty, "changes": changes}
 
 
-def run(database_path):
+def run(database_path, inherited_fd=None):
     path = status_path(database_path)
-    with (path.parent / "history-update.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    with update_lock(database_path, inherited_fd):
         try:
             def command(args):
                 return subprocess.run(args, cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE,
@@ -87,4 +99,4 @@ def run(database_path):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else None)

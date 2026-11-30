@@ -58,7 +58,11 @@ class Collector:
 
     async def collect(self, slot: int):
         self.last_attempt = self.clock()
-        reading = await fetch_reading(self.client, self.source_url)
+        try:
+            reading = await fetch_reading(self.client, self.source_url)
+        except Exception:
+            logger.exception("ESP32-Antwort konnte nicht verarbeitet werden")
+            reading = Reading.failure("invalid_response", "Fehler beim Verarbeiten der Antwort. Serverprotokoll prüfen.")
         try:
             write = asyncio.create_task(asyncio.to_thread(self.database.insert, slot, int(self.last_attempt), reading))
             try:

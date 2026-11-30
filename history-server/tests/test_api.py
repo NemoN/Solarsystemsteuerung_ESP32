@@ -31,6 +31,15 @@ def test_api_empty_status_and_static_offline_assets(client):
     assert client.get("/api/history").json()["sample_count"] == 0
 
 
+def test_health_detects_stopped_collector(tmp_path, monkeypatch):
+    async def stopped(_collector):
+        return
+
+    monkeypatch.setattr("app.main.Collector.run", stopped)
+    with TestClient(create_app(Settings(database_path=tmp_path / "archive.sqlite3"))) as client:
+        assert client.get("/healthz").status_code == 503
+
+
 def test_partial_values_status_filters_and_csv(client):
     reading = Reading((71.5, None, 49.6), ("ok", "sensor_error", "ok"), "partial")
     client.app.state.database.insert(900, 901, reading)

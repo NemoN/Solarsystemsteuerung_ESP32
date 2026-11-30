@@ -1,4 +1,6 @@
 import fcntl
+import os
+from pathlib import Path
 import socket
 import subprocess
 
@@ -8,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import create_app
 from app.server import bind_sockets
-from app.updater import check_updates
+from app.updater import check_updates, run, status_path, update_lock, write_status
 
 
 def git(directory, *args):
@@ -62,6 +64,58 @@ def test_check_endpoint_requires_same_origin_and_handles_errors(tmp_path, monkey
             raise subprocess.CalledProcessError(1, "git")
         monkeypatch.setattr("app.main.check_updates", failed)
         assert client.post("/api/update/check", headers={"origin": "http://testserver", "x-requested-with": "HistoryUI"}).status_code == 503
+
+
+def test_install_and_check_share_lock_with_worker(tmp_path, monkeypatch):
+    db = tmp_path / "archive.sqlite3"
+    monkeypatch.chdir(tmp_path)
+    headers = {"origin": "http://testserver", "x-requested-with": "HistoryUI"}
+    monkeypatch.setenv("HISTORY_UPDATE_ENABLED", "1")
+    child_fd = None
+
+    async def launch(*args, pass_fds, **kwargs):
+        nonlocal child_fd
+        assert args[-3:] == ("app.updater", str(db), str(pass_fds[0]))
+        # Wie bei exec behält der Kindprozess eine Kopie derselben offenen Datei.
+        child_fd = os.dup(pass_fds[0])
+
+    monkeypatch.setattr("app.main.asyncio.create_subprocess_exec", launch)
+    with TestClient(create_app(Settings(database_path=Path(db.name)), start_collector=False)) as client:
+        with update_lock(db):
+            write_status(status_path(db), "idle", "Bereit")
+            assert client.post("/api/update", headers=headers).status_code == 409
+            assert client.get("/api/update").json()["state"] == "idle"
+            assert child_fd is None
+
+        assert client.post("/api/update", headers=headers).status_code == 202
+        try:
+            assert client.post("/api/update", headers=headers).status_code == 409
+            assert client.post("/api/update/check", headers=headers).status_code == 409
+            assert client.get("/api/update").json()["state"] == "running"
+            def dirty_checkout(args, **kwargs):
+                assert args[:2] == ["git", "status"]
+                return subprocess.CompletedProcess(args, 0, stdout=" M changed.py")
+            monkeypatch.setattr("app.updater.subprocess.run", dirty_checkout)
+            run(db, os.dup(child_fd))
+        finally:
+            os.close(child_fd)
+        assert client.get("/api/update").json()["state"] == "error"
+        with update_lock(db):
+            pass
+
+
+def test_failed_worker_launch_releases_update_lock(tmp_path, monkeypatch):
+    db = tmp_path / "archive.sqlite3"
+    monkeypatch.setenv("HISTORY_UPDATE_ENABLED", "1")
+    async def failed_launch(*args, **kwargs):
+        raise OSError("Start fehlgeschlagen")
+    monkeypatch.setattr("app.main.asyncio.create_subprocess_exec", failed_launch)
+    with TestClient(create_app(Settings(database_path=db), start_collector=False)) as client:
+        response = client.post("/api/update", headers={"origin": "http://testserver", "x-requested-with": "HistoryUI"})
+        assert response.status_code == 500
+        assert client.get("/api/update").json()["state"] == "error"
+        with update_lock(db):
+            pass
 
 
 def test_bind_sockets_listen_and_cleanup_on_failure():

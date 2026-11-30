@@ -16,7 +16,7 @@ from .collector import Collector
 from .config import Settings
 from .database import Database, collector_lock
 from .history import build_history, csv_file, resolve_range, stream_csv
-from .updater import check_updates, status_path, write_status
+from .updater import UpdateBusy, check_updates, status_path, update_lock, write_status
 
 STATIC = Path(__file__).parent / "static"
 
@@ -41,6 +41,7 @@ def create_app(settings=None, *, start_collector=True, client=None, clock=time.t
             except (OSError, ValueError):
                 pass
             task = asyncio.create_task(collector.run()) if start_collector else None
+            app.state.collector_task = task
             app.state.database = database
             app.state.collector = collector
             try:
@@ -70,7 +71,10 @@ def create_app(settings=None, *, start_collector=True, client=None, clock=time.t
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/healthz")
-    def health():
+    async def health():
+        task = app.state.collector_task
+        if task is not None and task.done():
+            raise HTTPException(503, "Der Archivsammler läuft nicht mehr.")
         return {"status": "ok"}
 
     @app.get("/")
@@ -121,21 +125,24 @@ def create_app(settings=None, *, start_collector=True, client=None, clock=time.t
             raise HTTPException(503, "Update-Prüfung fehlgeschlagen. Git-Verbindung und Upstream prüfen.") from exc
 
     @app.post("/api/update", status_code=202)
-    def start_update(request: Request):
+    async def start_update(request: Request):
         require_update_request(request)
-        # Nur ein gestarteter Prozess pro Server; zusätzlich schützt flock vor parallelen Updates.
-        process = getattr(app.state, "update_process", None)
-        if process is not None and process.poll() is None:
-            raise HTTPException(409, "Ein Update läuft bereits.")
         try:
-            write_status(status_path(database.path), "running", "Update wird gestartet …")
-            app.state.update_process = subprocess.Popen(
-                [sys.executable, "-m", "app.updater", str(database.path)],
-                cwd=STATIC.parent.parent, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            with update_lock(database.path) as lock:
+                path = status_path(database.path)
+                write_status(path, "running", "Update wird gestartet …")
+                try:
+                    fd = lock.fileno()
+                    await asyncio.create_subprocess_exec(
+                        sys.executable, "-m", "app.updater", str(database.path.absolute()), str(fd),
+                        pass_fds=(fd,), cwd=STATIC.parent.parent, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError:
+                    write_status(path, "error", "Updateprozess konnte nicht gestartet werden.")
+                    raise
+        except UpdateBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
         except OSError as exc:
-            with suppress(OSError):
-                write_status(status_path(database.path), "error", "Updateprozess konnte nicht gestartet werden.")
             raise HTTPException(500, "Updateprozess konnte nicht gestartet werden.") from exc
         return {"state": "running"}
 

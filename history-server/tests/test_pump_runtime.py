@@ -20,6 +20,14 @@ def runtime():
             "years": [{"period": 2026, "solar": 10000, "combiToBuffer": 120, "bufferToCombi": 240}]}
 
 
+def test_invalid_runtime_year_preserves_valid_periods_and_temperatures(payload):
+    payload["pumpRuntime"] = runtime()
+    payload["pumpRuntime"]["years"][0]["period"] = 10**30
+    reading = parse_reading(payload)
+    assert reading.result == "ok"
+    assert [row.kind for row in reading.runtime] == ["day", "month"]
+
+
 def test_parse_validates_records_and_never_archives_simulation(payload):
     payload["pumpRuntime"] = runtime()
     values = parse_reading(payload).runtime

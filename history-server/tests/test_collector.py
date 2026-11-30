@@ -25,12 +25,39 @@ def test_simulation_creates_gap_without_archiving_dummy_values(payload):
     assert parse_reading(payload).temperatures == (71.5, 51.2, 49.6)
 
 
-@pytest.mark.parametrize("temperature", [None, "51.2", True, float("nan"), float("inf"), -242, 851])
+@pytest.mark.parametrize("temperature", [None, "51.2", True, float("nan"), float("inf"), -242, 851, 10**400])
 def test_bad_sensor_does_not_discard_other_values(payload, temperature):
     payload["controllers"][2]["temperature"] = temperature
     reading = parse_reading(payload)
     assert reading.temperatures == (71.5, None, 49.6)
+    assert reading.sensor_status[1] == "invalid"
     assert reading.result == "partial"
+
+
+def test_collector_continues_after_parser_error(db, payload, monkeypatch):
+    def parse_response(response):
+        if response is None:
+            raise ValueError("Simulierter Parserfehler")
+        return parse_reading(response)
+
+    async def scenario():
+        clock = [899]
+        async def sleep(_):
+            if clock[0] == 1800:
+                raise asyncio.CancelledError()
+            clock[0] = 900 if clock[0] < 900 else 1800
+
+        responses = iter([b"null", json.dumps(payload).encode()])
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, content=next(responses)))
+        async with httpx.AsyncClient(transport=transport) as client:
+            collector = Collector(db, "http://esp32/api/status", client=client, clock=lambda: clock[0], sleep=sleep)
+            with pytest.raises(asyncio.CancelledError):
+                await collector.run()
+
+    monkeypatch.setattr("app.collector.parse_reading", parse_response)
+    asyncio.run(scenario())
+    assert [(row["timestamp_utc"], row["result"]) for row in db.rows(0, 2700)] == [
+        (900, "invalid_response"), (1800, "ok")]
 
 
 def test_fault_missing_duplicate_and_unknown_ids(payload):
